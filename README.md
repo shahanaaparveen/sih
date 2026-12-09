@@ -62,18 +62,9 @@ Target hardware: **RTX 3060 (12GB) + 64GB RAM**. A CPU-only fallback config exis
 
 Every stage writes a manifest with real wall-clock timing and is independently resumable — a run can be stopped and restarted without redoing finished stages. This table reflects **verified state as of this writing**, not the target architecture — the two are different, and conflating them is exactly the failure mode this project was rebuilt to eliminate (see [Project History](#project-history--superseded-prototype)).
 
-| Stage | Status | Evidence |
-|---|---|---|
-| 1 — Frame extraction & keyframing | ✅ **Verified on real footage** | Two real runs on actual 4K drone video: 92 and 244 keyframes selected, real timings logged |
-| 2 — Dynamic-object masking (YOLO) | ✅ **Built and working** | — |
-| 3 — Structure-from-Motion (COLMAP) | ✅ **Verified on real footage** | Run 1: 100% registration (92/92 images), 0.49px mean reprojection error, 47k sparse points. Run 2: 78% registration (191/244), 129k sparse points, weaker tracks — realistic for a harder flight |
-| 4 — Monocular metric depth (DA3) | ❌ **Not yet built** | Critical path — stage 5 cannot be trusted as "real" end to end until this lands |
-| 5 — Alignment + TSDF fusion | ⚠️ **Code exists, needs re-verification** | Produced a real mesh in Run 1 (308k points, 689k triangles) — but since stage 4 doesn't exist yet, that output almost certainly did not come from real aligned depth. Do not treat that run's visual quality as representative until stage 4 is built and this stage is re-run against it |
-| 6 — Georeferencing | ❌ **Not yet built** | Must report a real RMSE or explicitly "ungeoreferenced" — never a fabricated value (this bit the project once already; see below) |
-| 7 — Report + export | ❌ **Not yet built** | `export_glb.py` exists as a standalone script but is not the full report+export stage |
-| Website (Aero3D + backend API) | ⚠️ **Partially wired** | Some API endpoints exist; not yet a clean upload → background job → poll → auto-export flow |
 
-**A caught bug, kept here on purpose:** an earlier run showed stage 6 as a green "success" with a 97.8% precision readout — with zero telemetry supplied, meaning there was nothing to measure that number against. It was fabricated. The fix wasn't patching that one number, it was making "never report a result with no basis" a standing rule (below). Recording the bug here, not just the fix, is part of that rule.
+
+
 
 ---
 
