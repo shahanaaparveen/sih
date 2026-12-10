@@ -18,6 +18,7 @@ import os
 import sqlite3
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 
@@ -56,10 +57,18 @@ class SqliteStore:
             c.execute("CREATE INDEX IF NOT EXISTS idx_docs_coll "
                       "ON documents(collection, created_at DESC)")
 
+    @contextmanager
     def _conn(self):
         c = sqlite3.connect(self.path)
         c.row_factory = sqlite3.Row
-        return c
+        try:
+            yield c
+            c.commit()
+        except Exception:
+            c.rollback()
+            raise
+        finally:
+            c.close()
 
     def insert(self, collection: str, doc: Dict[str, Any]) -> str:
         doc_id, created, doc = _doc_id_created(doc)
@@ -112,7 +121,7 @@ class SupabaseStore:
         doc_id, created, doc = _doc_id_created(doc)
         row = {"id": doc_id, "collection": collection, "created_at": created,
                "data": json.loads(json.dumps(doc, default=str))}
-        self.client.table(self.TABLE).insert(row).execute()
+        self.client.table(self.TABLE).upsert(row).execute()
         return doc_id
 
     def list(self, collection: str, limit: int = 20) -> List[Dict[str, Any]]:
@@ -155,8 +164,13 @@ def get_store():
                 print("[DB] Supabase document store connected")
                 return _store
             except Exception as e:
+                if settings.production:
+                    _store = None
+                    raise RuntimeError("Production Supabase document storage is unavailable") from e
                 print(f"[DB] Supabase unavailable ({e}); falling back to SQLite")
+        elif settings.production:
+            raise RuntimeError("USE_SUPABASE must be enabled in production")
         backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        _store = SqliteStore(os.path.join(backend_dir, "storage", "aero3d.db"))
+        _store = SqliteStore(os.path.join(settings.STORAGE_ROOT, "aero3d.db"))
         print(f"[DB] SQLite document store at {_store.path}")
         return _store

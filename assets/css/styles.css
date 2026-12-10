@@ -61,6 +61,14 @@
   --font-mono: 'JetBrains Mono', monospace;
 }
 
+body:not(.auth-ready) .app-shell,
+body:not(.auth-ready) > .topbar { display: none !important; }
+.auth-gate { position: fixed; inset: 0; z-index: 10000; display: grid; place-items: center; padding: 24px; background: var(--bg-canvas); }
+.auth-gate[hidden] { display: none; }
+.auth-card { display: grid; gap: 12px; width: min(100%, 420px); padding: 28px; border: 2px solid #000; background: #fff; box-shadow: 8px 8px 0 #000; }
+.auth-card p { margin: 0; }
+.auth-card input { min-height: 44px; padding: 8px 10px; border: 2px solid #000; font: inherit; }
+
 /* Global Reset & Base */
 * {
   box-sizing: border-box;

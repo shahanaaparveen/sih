@@ -1,0 +1,15 @@
+.git
+.github
+.venv
+venv
+ENV
+node_modules
+dist
+.vercel
+scratch
+uploads
+__pycache__
+*.py[cod]
+backend/storage/**
+!backend/storage/**/.gitkeep
+assets/media/sample_4k.mp4

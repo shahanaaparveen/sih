@@ -98,7 +98,8 @@ def _run_pipeline(
     similarity_threshold: float = SIMILARITY_THRESHOLD,
     keyframe_mode: str = DEFAULT_KEYFRAME_MODE,
     target_overlap: Optional[float] = None,
-    min_overlap: Optional[float] = None
+    min_overlap: Optional[float] = None,
+    project_id: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     High-Performance Single-Pass Video Pipeline:
@@ -108,7 +109,7 @@ def _run_pipeline(
     global pipeline_progress
     if keyframe_mode not in KEYFRAME_MODES:
         raise ValueError(f"keyframe_mode must be one of {KEYFRAME_MODES}, got {keyframe_mode!r}")
-    slug = project_slug(filename)
+    slug = project_id or project_slug(filename)
     frames_dir = os.path.join(storage_dirs["frames"], slug)
     keyframes_dir = os.path.join(storage_dirs["keyframes"], slug)
     trajectories_dir = storage_dirs["trajectories"]
@@ -480,14 +481,15 @@ def process_video_pipeline(
     similarity_threshold: float = SIMILARITY_THRESHOLD,
     keyframe_mode: str = DEFAULT_KEYFRAME_MODE,
     target_overlap: Optional[float] = None,
-    min_overlap: Optional[float] = None
+    min_overlap: Optional[float] = None,
+    project_id: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     Runs the single-pass pipeline and keeps pipeline_progress truthful on failure.
     """
     try:
         return _run_pipeline(video_path, filename, storage_dirs, sharpness_threshold, similarity_threshold,
-                             keyframe_mode, target_overlap, min_overlap)
+                             keyframe_mode, target_overlap, min_overlap, project_id)
     except Exception as err:
         pipeline_progress["status"] = "FAILED"
         pipeline_progress["percent"] = 0

@@ -3,6 +3,8 @@ import sys
 import json
 import shutil
 import threading
+import logging
+import uuid
 from datetime import datetime
 from typing import Optional, Dict, Any, List
 
@@ -29,6 +31,9 @@ if BACKEND_DIR not in sys.path:
 
 from config import settings
 from db.store import get_store
+from db.jobs import get_job_queue
+from db.projects import get_project_repository
+from services.auth import verify_access_token
 from services.video_processor import (process_video_pipeline, get_video_metadata, get_current_progress, project_slug,
                                       KEYFRAME_MODES, DEFAULT_KEYFRAME_MODE)
 from services import stage04 as stage04_service
@@ -38,8 +43,9 @@ from services import georef
 from services import exporter
 from services import confidence
 from services import meshing
+from services.object_storage import get_object_storage
 
-STORAGE_DIR = os.path.join(BACKEND_DIR, "storage")
+STORAGE_DIR = settings.STORAGE_ROOT
 VIDEOS_DIR = os.path.join(STORAGE_DIR, "videos")
 FRAMES_DIR = os.path.join(STORAGE_DIR, "frames")
 KEYFRAMES_DIR = os.path.join(STORAGE_DIR, "keyframes")
@@ -48,6 +54,92 @@ STAGE04_STORAGE = os.path.join(STORAGE_DIR, "stage04")
 
 for d in [VIDEOS_DIR, FRAMES_DIR, KEYFRAMES_DIR, TRAJECTORIES_DIR, STAGE04_STORAGE]:
     os.makedirs(d, exist_ok=True)
+
+logger = logging.getLogger("aero3d.api")
+
+
+def _persist_project_artifacts(slug: str, owner_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Upload durable project inputs and outputs before declaring the operation complete."""
+    if not settings.USE_SUPABASE:
+        if settings.production:
+            raise RuntimeError("Persistent Supabase storage is required in production")
+        return []
+    storage = get_object_storage()
+    uploaded = []
+    # Project-scoped working outputs. The shared flat compatibility folders are excluded.
+    roots = [os.path.join(VIDEOS_DIR, slug), os.path.join(FRAMES_DIR, slug), os.path.join(KEYFRAMES_DIR, slug),
+             os.path.join(STAGE04_STORAGE, slug), os.path.join(TRAJECTORIES_DIR, f"{slug}.json")]
+    if latest_results and latest_results.get("project_slug", project_slug(latest_results.get("filename", ""))) == slug:
+        results_cache = get_project_cache_path(latest_results.get("filename", ""), slug)
+        if os.path.isfile(results_cache):
+            roots.append(results_cache)
+    for root in roots:
+        if os.path.isfile(root):
+            files = [root]
+            relbase = os.path.dirname(root)
+        elif os.path.isdir(root):
+            relbase = root
+            files = [os.path.join(parent, name) for parent, _, names in os.walk(root) for name in names]
+        else:
+            continue
+        for local_path in files:
+            rel = os.path.relpath(local_path, relbase).replace(os.sep, "/")
+            object_path = f"{slug}/{rel}"
+            storage.upload_file(settings.SUPABASE_RESULTS_BUCKET, object_path, local_path)
+            uploaded.append({"bucket": settings.SUPABASE_RESULTS_BUCKET, "path": object_path,
+                             "kind": "artifact", "size": os.path.getsize(local_path),
+                             "local_path": os.path.relpath(local_path, STORAGE_DIR).replace(os.sep, "/")})
+
+    store = get_store()
+    for artifact in uploaded:
+        artifact_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{artifact['bucket']}/{artifact['path']}"))
+        artifact["id"] = artifact_id
+        store.insert("artifacts", {"id": artifact_id, "project_id": slug, **artifact})
+    owner_id = owner_id or (latest_results or {}).get("owner_id")
+    if owner_id:
+        project_repo = get_project_repository()
+        project = project_repo.get(slug, owner_id)
+        if project:
+            project["artifacts"] = uploaded
+            project_repo.upsert(project)
+    return uploaded
+
+
+def _persist_video_input(slug: str, video_path: str) -> None:
+    if not settings.USE_SUPABASE:
+        if settings.production:
+            raise RuntimeError("Persistent Supabase storage is required in production")
+        return
+    object_path = f"{slug}/{os.path.basename(video_path)}"
+    get_object_storage().upload_file(settings.SUPABASE_VIDEO_BUCKET, object_path, video_path)
+    artifact_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{settings.SUPABASE_VIDEO_BUCKET}/{object_path}"))
+    get_store().insert("artifacts", {"id": artifact_id, "project_id": slug,
+                                      "bucket": settings.SUPABASE_VIDEO_BUCKET, "path": object_path,
+                                      "kind": "video", "size": os.path.getsize(video_path),
+                                      "local_path": os.path.relpath(video_path, STORAGE_DIR).replace(os.sep, "/")})
+
+
+def restore_project_artifacts(project: Dict[str, Any]) -> None:
+    """Restore an owner's private project files from Supabase into the configured working root."""
+    for artifact in project.get("artifacts") or []:
+        local_rel = artifact.get("local_path")
+        bucket, object_path = artifact.get("bucket"), artifact.get("path")
+        if not (local_rel and bucket and object_path):
+            continue
+        local_path = os.path.abspath(os.path.join(STORAGE_DIR, local_rel))
+        if os.path.commonpath([os.path.abspath(STORAGE_DIR), local_path]) != os.path.abspath(STORAGE_DIR):
+            raise HTTPException(status_code=400, detail="Invalid artifact reference.")
+        if not os.path.isfile(local_path):
+            get_object_storage().download_file(bucket, object_path, local_path)
+
+
+def _processing_dependencies():
+    import importlib.util
+    return {"ffmpeg": shutil.which("ffmpeg") is not None,
+            "colmap_binary": shutil.which("colmap") is not None,
+            "pycolmap": importlib.util.find_spec("pycolmap") is not None,
+            "torch": importlib.util.find_spec("torch") is not None,
+            "open3d": importlib.util.find_spec("open3d") is not None}
 
 STORAGE_CONFIG = {
     "videos": VIDEOS_DIR,
@@ -73,6 +165,47 @@ app.add_middleware(
 
 
 @app.middleware("http")
+async def authenticate_api_requests(request: Request, call_next):
+    path = request.url.path
+    if not path.startswith("/api/") or path in {"/api/health", "/api/ready"} or request.method == "OPTIONS":
+        return await call_next(request)
+    if not settings.AUTH_REQUIRED and not settings.production:
+        request.state.user_id = "local-user"
+    else:
+        authorization = request.headers.get("authorization", "")
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not token:
+            return JSONResponse(status_code=401, content={"detail": "Sign in to access Aero3D."})
+        try:
+            request.state.user_id = verify_access_token(token)
+        except ValueError:
+            return JSONResponse(status_code=401, content={"detail": "Invalid or expired access token."})
+
+    project_id = request.query_params.get("project_id")
+    if not project_id and path.startswith("/api/projects/"):
+        parts = path.split("/")
+        if len(parts) > 3 and parts[3] not in {"select", ""}:
+            project_id = parts[3]
+    if project_id:
+        project = get_project_repository().get(project_id, request.state.user_id)
+        if not project:
+            return JSONResponse(status_code=404, content={"detail": "Project not found."})
+        request.state.project = project
+        if (latest_results and latest_results.get("project_id") != project_id and
+                path != "/api/projects/select" and not path.startswith("/api/jobs/") and
+                path != "/api/projects" and not path.endswith("/url")):
+            return JSONResponse(status_code=409, content={"detail": "This API process has another project active. Select this project again and retry."})
+    elif path in {"/api/projects", "/api/telemetry", "/api/pipeline/job", "/api/pipeline/jobs", "/api/process-video", "/api/video/upload"} or path.startswith("/api/jobs/"):
+        pass
+    elif latest_results and latest_results.get("project_id"):
+        if latest_results.get("owner_id") != request.state.user_id:
+            return JSONResponse(status_code=404, content={"detail": "Project not found."})
+    elif path not in {"/api/projects", "/api/telemetry", "/api/pipeline/job", "/api/pipeline/jobs", "/api/process-video", "/api/video/upload"} and not path.startswith("/api/jobs/"):
+        return JSONResponse(status_code=404, content={"detail": "Select a project first."})
+    return await call_next(request)
+
+
+@app.middleware("http")
 async def revalidate_frontend(request: Request, call_next):
     """Always revalidate the frontend so edits to index.html / assets are never served stale from cache."""
     resp = await call_next(request)
@@ -88,9 +221,9 @@ DB_NAME = "aero3d_db"
 CACHE_FILE = os.path.join(STORAGE_DIR, "latest_pipeline_results.json")
 latest_results: Optional[Dict[str, Any]] = None
 
-def get_project_cache_path(filename: str) -> str:
+def get_project_cache_path(filename: str, project_id: Optional[str] = None) -> str:
     safe_name = "".join(c for c in filename if c.isalnum() or c in "._- ")
-    return os.path.join(STORAGE_DIR, f"results_{safe_name}.json")
+    return os.path.join(STORAGE_DIR, f"results_{project_id or safe_name}.json")
 
 def load_cached_results():
     global latest_results
@@ -101,7 +234,7 @@ def load_cached_results():
                 fname = latest_results.get("filename")
                 print(f"[CACHE] Loaded latest results for {fname}")
                 if fname:
-                    p_path = get_project_cache_path(fname)
+                    p_path = get_project_cache_path(fname, latest_results.get("project_id"))
                     if not os.path.exists(p_path):
                         with open(p_path, "w", encoding="utf-8") as pf:
                             json.dump(latest_results, pf, indent=2)
@@ -118,7 +251,7 @@ def save_cached_results(data: Dict[str, Any]):
             json.dump(data, f, indent=2)
         fname = data.get("filename")
         if fname:
-            p_path = get_project_cache_path(fname)
+            p_path = get_project_cache_path(fname, data.get("project_id"))
             with open(p_path, "w", encoding="utf-8") as pf:
                 json.dump(data, pf, indent=2)
     except Exception as e:
@@ -159,6 +292,11 @@ def active_video_path() -> Optional[str]:
     if not (latest_results and latest_results.get("filename")):
         return None
     safe_name = "".join(c for c in latest_results["filename"] if c.isalnum() or c in "._- ")
+    project_id = latest_results.get("project_id")
+    if project_id:
+        scoped = os.path.join(VIDEOS_DIR, project_id, safe_name)
+        if os.path.isfile(scoped):
+            return scoped
     for base in (VIDEOS_DIR, os.path.join(PROJECT_ROOT, "uploads")):
         candidate = os.path.join(base, safe_name)
         if os.path.isfile(candidate):
@@ -191,6 +329,7 @@ def load_frame(frame_index: int) -> Optional[np.ndarray]:
 
 @app.post("/api/process-video")
 def process_video_endpoint(
+    request: Request,
     video: Optional[UploadFile] = File(None),
     file: Optional[UploadFile] = File(None),
     sharpness_threshold: float = 100.0,
@@ -207,8 +346,6 @@ def process_video_endpoint(
     - Calculates camera trajectory using ALL extracted frames
     - Returns structured results
     """
-    # Plain `def` (not `async def`): FastAPI runs it in a worker thread, so the long OpenCV
-    # pass below does not freeze the event loop and /api/progress keeps answering.
     upload_file = video or file
     if not upload_file or not upload_file.filename:
         raise HTTPException(status_code=400, detail="No video file provided in multipart/form-data.")
@@ -219,12 +356,8 @@ def process_video_endpoint(
     if keyframe_mode not in KEYFRAME_MODES:
         raise HTTPException(status_code=400, detail=f"keyframe_mode must be one of {list(KEYFRAME_MODES)}.")
 
-    if not PIPELINE_LOCK.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="Another video is already being processed. Please wait for it to finish.")
-    try:
-        return _process_uploaded_video(upload_file, sharpness_threshold, similarity_threshold, keyframe_mode)
-    finally:
-        PIPELINE_LOCK.release()
+    return _enqueue_uploaded_video(upload_file, request.state.user_id, sharpness_threshold,
+                                   similarity_threshold, keyframe_mode)
 
 
 def _silent_remove(path: str):
@@ -265,15 +398,58 @@ def _save_upload_limited(upload_file: UploadFile, target_path: str, max_bytes: i
     return written
 
 
+def _enqueue_uploaded_video(upload_file: UploadFile, owner_id: str, sharpness_threshold: float,
+                            similarity_threshold: float, keyframe_mode: str):
+    filename = _clean_upload_name(upload_file.filename)
+    project_id = str(uuid.uuid4())
+    job_id = str(uuid.uuid4())
+    local_path = os.path.join(VIDEOS_DIR, project_id, filename)
+    os.makedirs(os.path.dirname(local_path), exist_ok=True)
+    size = _save_upload_limited(upload_file, local_path, settings.MAX_UPLOAD_BYTES)
+    bucket = settings.SUPABASE_VIDEO_BUCKET if settings.USE_SUPABASE else None
+    input_path = f"{project_id}/{filename}" if bucket else local_path
+    try:
+        if bucket:
+            get_object_storage().upload_file(bucket, input_path, local_path)
+        elif settings.production:
+            raise RuntimeError("Production video uploads require private Supabase Storage")
+
+        artifact = {"id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"{bucket or 'local'}/{input_path}")),
+                    "bucket": bucket, "path": input_path if bucket else None,
+                    "local_path": os.path.relpath(local_path, STORAGE_DIR).replace(os.sep, "/"),
+                    "kind": "video", "size": size}
+        project = {"id": project_id, "owner_id": owner_id, "filename": filename,
+                   "status": "QUEUED", "data": {"project_id": project_id, "project_slug": project_id,
+                   "owner_id": owner_id, "filename": filename, "success": False},
+                   "artifacts": [artifact]}
+        get_project_repository().upsert(project)
+        get_job_queue().enqueue({"id": job_id, "project_id": project_id, "owner_id": owner_id,
+                                 "job_type": "video_ingest", "input_bucket": bucket,
+                                 "input_path": input_path, "max_attempts": settings.JOB_MAX_ATTEMPTS,
+                                 "params": {"filename": filename, "local_path": artifact["local_path"],
+                                            "sharpness_threshold": sharpness_threshold,
+                                            "similarity_threshold": similarity_threshold,
+                                            "keyframe_mode": keyframe_mode}})
+    except Exception:
+        _silent_remove(local_path)
+        shutil.rmtree(os.path.dirname(local_path), ignore_errors=True)
+        logger.exception("Unable to queue video processing", extra={"project_id": project_id, "job_id": job_id})
+        raise HTTPException(status_code=503, detail="Video could not be queued. Check storage and database readiness.")
+    return JSONResponse(status_code=202, content={"success": True, "job_id": job_id,
+                          "project_id": project_id, "filename": filename, "status": "QUEUED"})
+
+
 def _process_uploaded_video(upload_file: UploadFile, sharpness_threshold: float, similarity_threshold: float,
                             keyframe_mode: str):
     clean_filename = _clean_upload_name(upload_file.filename)
     target_path = os.path.join(VIDEOS_DIR, clean_filename)
     size = _save_upload_limited(upload_file, target_path, settings.MAX_UPLOAD_BYTES)
+    slug = project_slug(clean_filename)
     print(f"[API] Uploaded video saved: {target_path} ({size} bytes)")
 
     # Execute full pipeline
     try:
+        _persist_video_input(slug, target_path)
         results = process_video_pipeline(
             video_path=target_path,
             filename=clean_filename,
@@ -282,7 +458,9 @@ def _process_uploaded_video(upload_file: UploadFile, sharpness_threshold: float,
             similarity_threshold=similarity_threshold,
             keyframe_mode=keyframe_mode
         )
+        slug = results.get("project_slug") or project_slug(clean_filename)
         save_cached_results(results)
+        _persist_project_artifacts(slug)
 
         # Record the run to the document store
         try:
@@ -302,8 +480,7 @@ def _process_uploaded_video(upload_file: UploadFile, sharpness_threshold: float,
         return JSONResponse(status_code=200, content=results)
 
     except Exception as e:
-        import traceback
-        traceback.print_exc()
+        logger.exception("Video processing failed", extra={"project_id": project_slug(clean_filename)})
         # A failed run must not leave an unprocessable file behind as a phantom "READY" project
         try:
             os.remove(target_path)
@@ -311,7 +488,51 @@ def _process_uploaded_video(upload_file: UploadFile, sharpness_threshold: float,
             pass
         for base in (FRAMES_DIR, KEYFRAMES_DIR):
             shutil.rmtree(os.path.join(base, project_slug(clean_filename)), ignore_errors=True)
-        raise HTTPException(status_code=500, detail=f"Pipeline processing failed: {e}")
+        raise HTTPException(status_code=500, detail="Video processing failed. Check backend logs.")
+
+
+def execute_queued_video_job(job: Dict[str, Any], video_path: str) -> Dict[str, Any]:
+    """Run the existing single-pass video pipeline for a claimed durable job."""
+    params = job.get("params") or {}
+    project_id = job["project_id"]
+    results = process_video_pipeline(
+        video_path=video_path, filename=params["filename"], storage_dirs=STORAGE_CONFIG,
+        sharpness_threshold=float(params.get("sharpness_threshold", 100.0)),
+        similarity_threshold=float(params.get("similarity_threshold", 0.95)),
+        keyframe_mode=params.get("keyframe_mode", DEFAULT_KEYFRAME_MODE), project_id=project_id)
+    results["project_id"] = project_id
+    results["owner_id"] = job["owner_id"]
+    save_cached_results(results)
+    artifacts = _persist_project_artifacts(project_id, job["owner_id"])
+    get_project_repository().upsert({"id": project_id, "owner_id": job["owner_id"],
+        "filename": results["filename"], "status": "COMPLETED", "data": results,
+        "artifacts": artifacts})
+    return results
+
+
+def execute_queued_stage04_job(job: Dict[str, Any], progress_callback) -> Dict[str, Any]:
+    project = get_project_repository().get(job["project_id"], job["owner_id"])
+    if not project:
+        raise FileNotFoundError("Project metadata is unavailable")
+    restore_project_artifacts(project)
+    results = project.get("data") or {}
+    if not results.get("keyframes"):
+        raise RuntimeError("Project has no processed keyframes")
+    slug = job["project_id"]
+    params = job.get("params") or {}
+    summary = sfm_local.run_local_stage04(
+        results, _project_keyframes_dir(slug), _project_frames_dir(slug), _stage04_dir(slug), slug,
+        device=params.get("device", "cpu"), matcher=params.get("matcher", "auto"),
+        run_depth=bool(params.get("run_depth", True)), num_threads=params.get("num_threads") or None,
+        max_features=int(params.get("max_features", 3072)), progress=progress_callback)
+    results["stage04_summary"] = summary
+    results["stage04_status"] = "COMPLETED"
+    save_cached_results(results)
+    artifacts = _persist_project_artifacts(slug, job["owner_id"])
+    get_project_repository().upsert({"id": slug, "owner_id": job["owner_id"],
+        "filename": results["filename"], "status": "COMPLETED", "data": results,
+        "artifacts": artifacts})
+    return summary
 
 @app.get("/api/progress")
 async def get_pipeline_progress():
@@ -323,10 +544,11 @@ async def get_pipeline_progress():
 # Backward-compatible upload endpoint
 @app.post("/api/video/upload")
 def legacy_upload_video(
+    request: Request,
     video: Optional[UploadFile] = File(None),
     file: Optional[UploadFile] = File(None)
 ):
-    return process_video_endpoint(video=video, file=file)
+    return process_video_endpoint(request=request, video=video, file=file)
 
 # ==========================================
 # 2. FRAME & KEYFRAME ACCESS ENDPOINTS
@@ -630,8 +852,14 @@ async def get_trajectory_endpoint():
 
 @app.get("/api/health")
 async def health_check():
-    store = get_store()
-    db_ok = store.healthy()
+    db_ok = False
+    db_backend = "unavailable"
+    try:
+        store = get_store()
+        db_ok = store.healthy()
+        db_backend = store.backend
+    except Exception:
+        logger.exception("Database health check failed")
     counts = {"telemetry_logs": 0, "pipeline_jobs": 0}
     if db_ok:
         try:
@@ -648,30 +876,54 @@ async def health_check():
         "backend": "FastAPI",
         "keyframe_modes": list(KEYFRAME_MODES),
         "default_keyframe_mode": DEFAULT_KEYFRAME_MODE,
-        "db_backend": store.backend,
+        "db_backend": db_backend,
         "db_connected": db_ok,
         "database": DB_NAME,
         "collections": counts,
         "storage": {
             "extracted_frames_stored": total_extracted,
-            "keyframes_stored": total_kf
+            "keyframes_stored": total_kf,
+            "backend": "supabase" if settings.USE_SUPABASE else "local",
+            "durable": bool(settings.USE_SUPABASE and settings.SUPABASE_SERVICE_ROLE_KEY)
         },
+        "dependencies": _processing_dependencies(),
         "timestamp": datetime.utcnow().isoformat() + "Z"
     }
+
+
+@app.get("/api/ready")
+async def readiness_check():
+    report = await health_check()
+    storage_ok = False
+    if settings.USE_SUPABASE:
+        try:
+            storage_ok = get_object_storage().healthy()
+        except Exception:
+            logger.exception("Object storage health check failed")
+    elif not settings.production:
+        storage_ok = True
+    dependencies = report["dependencies"]
+    ready = (report["db_connected"] and storage_ok and all(dependencies.values()))
+    body = {"status": "READY" if ready else "NOT_READY", "database": report["db_connected"],
+            "database_backend": report["db_backend"], "object_storage": storage_ok,
+            "processing_dependencies": dependencies}
+    return JSONResponse(status_code=200 if ready else 503, content=body)
 
 @app.post("/api/telemetry")
 async def log_telemetry(request: Request):
     try:
         data = await request.json()
+        data["owner_id"] = request.state.user_id
         doc_id = get_store().insert("telemetry_logs", data)
         return {"success": True, "id": doc_id}
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": "Failed to save telemetry."})
 
 @app.get("/api/telemetry")
-async def get_telemetry():
+async def get_telemetry(request: Request):
     try:
-        logs = get_store().list("telemetry_logs", limit=20)
+        logs = [x for x in get_store().list("telemetry_logs", limit=1000)
+                if x.get("owner_id") == request.state.user_id][:20]
         return {"success": True, "count": len(logs), "logs": logs}
     except Exception:
         return JSONResponse(status_code=500, content={"error": "Failed to read telemetry."})
@@ -680,233 +932,95 @@ async def get_telemetry():
 async def save_pipeline_job(request: Request):
     try:
         data = await request.json()
+        data["owner_id"] = request.state.user_id
         doc_id = get_store().insert("pipeline_jobs", data)
         return {"success": True, "id": doc_id}
     except Exception:
         return JSONResponse(status_code=500, content={"error": "Failed to save job."})
 
 @app.get("/api/pipeline/jobs")
-async def get_pipeline_jobs():
+async def get_pipeline_jobs(request: Request):
     try:
-        jobs = get_store().list("pipeline_jobs", limit=10)
+        jobs = [x for x in get_store().list("pipeline_jobs", limit=1000)
+                if x.get("owner_id") == request.state.user_id][:10]
         return {"success": True, "count": len(jobs), "jobs": jobs}
     except Exception:
         return JSONResponse(status_code=500, content={"error": "Failed to read jobs."})
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_job_status(job_id: str, request: Request):
+    job = get_job_queue().get(job_id, request.state.user_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return {"success": True, "job_id": job["id"], "project_id": job["project_id"],
+            "status": job["status"], "stage": job.get("stage"), "progress": job.get("progress") or {},
+            "attempts": job.get("attempts", 0), "error": job.get("error")}
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str, request: Request):
+    if not get_job_queue().cancel(job_id, request.state.user_id):
+        raise HTTPException(status_code=409, detail="Only queued jobs can be cancelled.")
+    return {"success": True, "job_id": job_id, "status": "CANCELLED"}
+
+
+@app.get("/api/projects/{project_id}/artifacts/{artifact_id}/url")
+async def get_artifact_signed_url(project_id: str, artifact_id: str, request: Request):
+    project = request.state.project
+    artifact = next((a for a in project.get("artifacts", []) if a.get("id") == artifact_id), None)
+    if not artifact or not artifact.get("bucket") or not artifact.get("path"):
+        raise HTTPException(status_code=404, detail="Artifact not found.")
+    signed_url = get_object_storage().signed_url(artifact["bucket"], artifact["path"])
+    return {"success": True, "url": signed_url, "expires_in": settings.SIGNED_URL_TTL_SECONDS}
 
 # ==========================================
 # 4.5. PROJECTS DIRECTORY & SELECTION API
 # ==========================================
 
 @app.get("/api/projects")
-async def get_projects_list():
-    """
-    Returns the list of all video projects (uploaded/processed)
-    with their keyframes, trajectory, total_frames, duration, fps, resolution.
-    """
-    projects_dict = {}
-
-    # 1. Inspect recorded pipeline jobs from the document store
-    try:
-        jobs = get_store().list("pipeline_jobs", limit=1000)
-        for job in jobs:
-            fname = job.get("filename")
-            if fname and fname not in projects_dict:
-                fps_val = float(job.get("fps") or 30.0)
-                total_f = int(job.get("total_frames") or 0)
-                dur_val = round(total_f / max(1.0, fps_val), 2)
-                projects_dict[fname] = {
-                    "filename": fname,
-                    "resolution": job.get("resolution", "3840 x 2160"),
-                    "fps": round(fps_val, 2),
-                    "duration": dur_val,
-                    "total_frames": total_f,
-                    "keyframes": int(job.get("keyframes") or 0),
-                    "trajectory_points": int(job.get("trajectory_points") or total_f),
-                    "created_at": str(job.get("created_at", "")),
-                    "status": "PROCESSED"
-                }
-    except Exception as e:
-        print(f"[PROJECTS DB ERROR] {e}")
-
-    # 2. Check storage/videos and uploads folders
-    search_dirs = [VIDEOS_DIR, os.path.join(PROJECT_ROOT, "uploads")]
-    for sdir in search_dirs:
-        if os.path.exists(sdir):
-            for fname in os.listdir(sdir):
-                if fname.lower().endswith(('.mp4', '.mov', '.avi', '.mkv')):
-                    fpath = os.path.join(sdir, fname)
-                    if fname not in projects_dict:
-                        w, h, fps, total_f = 0, 0, 30.0, 0
-                        dur = 0.0
-                        try:
-                            cap = cv2.VideoCapture(fpath)
-                            if cap.isOpened():
-                                w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                                h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                                fps = round(float(cap.get(cv2.CAP_PROP_FPS) or 30.0), 2)
-                                total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                                dur = round(total_f / fps, 2) if fps > 0 else 0.0
-                                cap.release()
-                        except Exception:
-                            pass
-                        mtime = datetime.fromtimestamp(os.path.getmtime(fpath)).isoformat()
-                        projects_dict[fname] = {
-                            "filename": fname,
-                            "resolution": f"{w} x {h}" if w and h else "3840 x 2160",
-                            "fps": fps,
-                            "duration": dur,
-                            "total_frames": total_f,
-                            "keyframes": None,          # unknown until the pipeline runs (do not fake it)
-                            "trajectory_points": None,
-                            "created_at": mtime,
-                            "status": "READY"
-                        }
-
-    # 3. Check individual per-project results_*.json files
-    if os.path.exists(STORAGE_DIR):
-        for f in os.listdir(STORAGE_DIR):
-            if f.startswith("results_") and f.endswith(".json"):
-                try:
-                    with open(os.path.join(STORAGE_DIR, f), "r", encoding="utf-8") as rf:
-                        rdata = json.load(rf)
-                        rfname = rdata.get("filename")
-                        if rfname:
-                            if rfname not in projects_dict:
-                                projects_dict[rfname] = {}
-                            projects_dict[rfname].update({
-                                "filename": rfname,
-                                "resolution": rdata.get("resolution", "3840 x 2160"),
-                                "fps": rdata.get("fps", 30.0),
-                                "duration": rdata.get("duration", 0.0),
-                                "total_frames": rdata.get("total_frames", 0),
-                                "keyframes": rdata.get("number_of_final_keyframes", len(rdata.get("keyframes", []))),
-                                "trajectory_points": rdata.get("trajectory_points", len(rdata.get("trajectory", []))),
-                                "status": "PROCESSED"
-                            })
-                except Exception:
-                    pass
-
-    # 4. Reflect current active results
-    if latest_results and "filename" in latest_results:
-        act_fname = latest_results.get("filename")
-        if act_fname in projects_dict:
-            projects_dict[act_fname].update({
-                "resolution": latest_results.get("resolution", projects_dict[act_fname]["resolution"]),
-                "fps": latest_results.get("fps", projects_dict[act_fname]["fps"]),
-                "duration": latest_results.get("duration", projects_dict[act_fname]["duration"]),
-                "total_frames": latest_results.get("total_frames", projects_dict[act_fname]["total_frames"]),
-                "keyframes": latest_results.get("number_of_final_keyframes", projects_dict[act_fname]["keyframes"]),
-                "trajectory_points": latest_results.get("trajectory_points", projects_dict[act_fname]["trajectory_points"]),
-                "status": "PROCESSED"
-            })
-
-    current_active_file = latest_results.get("filename") if latest_results else None
-    result_list = []
-    for fname, p in projects_dict.items():
-        safe_name = "".join(c for c in fname if c.isalnum() or c in "._- ")
-        mtime_ts = 0.0
-        candidate_paths = [
-            os.path.join(STORAGE_DIR, f"results_{safe_name}.json"),
-            os.path.join(VIDEOS_DIR, safe_name),
-            os.path.join(PROJECT_ROOT, "uploads", safe_name),
-            os.path.join(STORAGE_DIR, "latest_pipeline_results.json") if latest_results and latest_results.get("filename") == fname else None
-        ]
-        for cpath in candidate_paths:
-            if cpath and os.path.exists(cpath):
-                file_mtime = os.path.getmtime(cpath)
-                if file_mtime > mtime_ts:
-                    mtime_ts = file_mtime
-
-        if mtime_ts == 0.0:
-            if p.get("created_at"):
-                try:
-                    dt = datetime.fromisoformat(p["created_at"].replace("Z", "+00:00"))
-                    mtime_ts = dt.timestamp()
-                except Exception:
-                    mtime_ts = datetime.utcnow().timestamp()
-            else:
-                mtime_ts = datetime.utcnow().timestamp()
-
-        dt = datetime.fromtimestamp(mtime_ts)
-        p["last_modified_timestamp"] = mtime_ts
-        p["last_modified_iso"] = dt.isoformat()
-        p["last_modified"] = dt.strftime("%d %b %Y, %I:%M:%S %p")
-        p["is_active"] = (fname == current_active_file)
-        result_list.append(p)
-
-    # Sort in chronological order (most recently modified first)
-    result_list.sort(key=lambda x: x.get("last_modified_timestamp", 0), reverse=True)
-
-    return {"success": True, "count": len(result_list), "projects": result_list}
+async def get_projects_list(request: Request):
+    projects = []
+    for row in get_project_repository().list(request.state.user_id):
+        data = row.get("data") or {}
+        created = row.get("updated_at") or row.get("created_at") or ""
+        try:
+            modified = datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp()
+        except Exception:
+            modified = 0
+        projects.append({"project_id": row["id"], "filename": row.get("filename"),
+            "resolution": data.get("resolution"), "fps": data.get("fps"),
+            "duration": data.get("duration"), "total_frames": data.get("total_frames"),
+            "keyframes": data.get("number_of_final_keyframes"), "trajectory_points": data.get("trajectory_points"),
+            "created_at": created, "status": row.get("status", "QUEUED"),
+            "last_modified_timestamp": modified, "last_modified_iso": created,
+            "is_active": bool(latest_results and latest_results.get("project_id") == row["id"])})
+    projects.sort(key=lambda item: item["last_modified_timestamp"], reverse=True)
+    return {"success": True, "count": len(projects), "projects": projects}
 
 
 @app.post("/api/projects/select")
 @app.get("/api/projects/select")
-async def select_project_endpoint(filename: str = Query(...)):
+async def select_project_endpoint(request: Request, project_id: str = Query(...)):
     """
     Selects a video project by filename, loads its results into active state,
     and returns its keyframes, trajectory, total_frames, duration, fps, resolution.
     """
     global latest_results
-    safe_name = "".join(c for c in filename if c.isalnum() or c in "._- ")
-    proj_cache = get_project_cache_path(filename)
-    
-    loaded_data = None
-    if os.path.exists(proj_cache):
-        try:
-            with open(proj_cache, "r", encoding="utf-8") as f:
-                loaded_data = json.load(f)
-        except Exception as e:
-            print(f"[SELECT PROJECT CACHE READ ERROR] {e}")
+    project = request.state.project
+    loaded_data = project.get("data") or {}
+    if loaded_data.get("success"):
+        restore_project_artifacts(project)
 
-    if not loaded_data and latest_results and latest_results.get("filename") == filename:
-        loaded_data = latest_results
-
-    # Fallback to checking video files directly
-    if not loaded_data:
-        target_video = os.path.join(VIDEOS_DIR, safe_name)
-        if not os.path.exists(target_video):
-            alt_target = os.path.join(PROJECT_ROOT, "uploads", safe_name)
-            if os.path.exists(alt_target):
-                target_video = alt_target
-
-        if os.path.exists(target_video):
-            cap = cv2.VideoCapture(target_video)
-            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            fps = round(float(cap.get(cv2.CAP_PROP_FPS) or 30.0), 2)
-            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            dur = round(total / fps, 2) if fps > 0 else 0.0
-            cap.release()
-            loaded_data = {
-                "success": True,
-                "filename": filename,
-                "resolution": f"{w} x {h}",
-                "width": w,
-                "height": h,
-                "fps": fps,
-                "duration": dur,
-                "duration_seconds": dur,
-                "total_frames": total,      # real (from the video); the rest are unknown until processed
-                "number_of_extracted_frames": None,
-                "number_of_sharp_frames": None,
-                "number_of_final_keyframes": None,
-                "trajectory_points": None,
-                "successful_trajectory_matches": None,
-                "failed_trajectory_frames": None,
-                "processed": False,
-                "keyframes": [],
-                "trajectory": []
-            }
-        else:
-            raise HTTPException(status_code=404, detail=f"Project video '{filename}' not found.")
-
+    loaded_data["project_id"] = project_id
+    loaded_data["owner_id"] = request.state.user_id
     save_cached_results(loaded_data)
 
     return {
         "success": True,
-        "message": f"Project '{filename}' selected successfully",
+        "message": f"Project '{loaded_data.get('filename')}' selected successfully",
         "data": {
+            **loaded_data,
             "filename": loaded_data.get("filename"),
             "resolution": loaded_data.get("resolution"),
             "width": loaded_data.get("width"),
@@ -930,7 +1044,9 @@ def _resolve_project(project: Optional[str]):
     """(results, slug) for the named project, or the active one when `project` is omitted."""
     results = None
     if project:
-        if latest_results and latest_results.get("filename") == project:
+        if latest_results and latest_results.get("project_id") == project:
+            results = latest_results
+        elif latest_results and latest_results.get("filename") == project:
             results = latest_results
         else:
             cache = get_project_cache_path(project)
@@ -1022,6 +1138,7 @@ def stage04_import(file: UploadFile = File(...), project: Optional[str] = None):
             os.remove(incoming)
         except OSError:
             pass
+    _persist_project_artifacts(slug)
     return {"success": True, "summary": summary}
 
 
@@ -1055,38 +1172,33 @@ def stage04_depth_info(frame_index: int, project: Optional[str] = None):
 
 
 @app.post("/api/stage04/run")
-def stage04_run(project: Optional[str] = None, device: str = "cpu", matcher: str = "auto",
+def stage04_run(request: Request, project: Optional[str] = None, device: str = "cpu", matcher: str = "auto",
                 run_depth: bool = True, num_threads: int = 4, max_features: int = 3072):
-    """Runs pose (COLMAP) + optional depth locally in a background thread. No Colab round-trip.
-    Poll /api/stage04/run_progress; when COMPLETED, read results via /api/stage04/status|scene|depth."""
-    results, slug = _resolve_project(project)
-    if not STAGE04_LOCK.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="A Stage 04 run is already in progress.")
-    stage04_progress.update({"status": "RUNNING", "stage": "starting", "message": "", "project": results["filename"]})
-
-    def _cb(stage: str, message: str):
-        stage04_progress.update({"stage": stage, "message": message})
-
-    def _work():
-        try:
-            summary = sfm_local.run_local_stage04(
-                results, _project_keyframes_dir(slug), _project_frames_dir(slug), _stage04_dir(slug), slug,
-                device=device, matcher=matcher, run_depth=run_depth, num_threads=(num_threads or None),
-                max_features=max_features, progress=_cb)
-            stage04_progress.update({"status": "COMPLETED", "stage": "done",
-                                     "message": f"verdict={summary.get('verdict')}"})
-        except Exception as e:
-            stage04_progress.update({"status": "FAILED", "stage": "error", "message": str(e)})
-        finally:
-            STAGE04_LOCK.release()
-
-    threading.Thread(target=_work, daemon=True).start()
-    return {"success": True, "started": True, "project": results["filename"]}
+    """Queue real COLMAP/depth work for the Render background worker."""
+    project_row = request.state.project
+    results = project_row.get("data") or {}
+    if not results.get("keyframes"):
+        raise HTTPException(status_code=400, detail="Process a video before starting Stage 04.")
+    job_id = str(uuid.uuid4())
+    project_id = project_row["id"]
+    get_job_queue().enqueue({"id": job_id, "project_id": project_id, "owner_id": request.state.user_id,
+        "job_type": "stage04", "input_bucket": None, "input_path": None,
+        "max_attempts": settings.JOB_MAX_ATTEMPTS,
+        "params": {"device": device, "matcher": matcher, "run_depth": run_depth,
+                   "num_threads": num_threads, "max_features": max_features}})
+    return JSONResponse(status_code=202, content={"success": True, "job_id": job_id,
+        "project_id": project_id, "status": "QUEUED"})
 
 
 @app.get("/api/stage04/run_progress")
-def stage04_run_progress():
-    return dict(stage04_progress)
+def stage04_run_progress(request: Request):
+    project_id = request.query_params.get("project_id")
+    if not project_id:
+        return {"status": "IDLE", "stage": "", "message": "No active project"}
+    jobs = get_store().list("pipeline_jobs", limit=1000)
+    row = next((j for j in jobs if j.get("project_id") == project_id and j.get("job_type") == "stage04"
+                and j.get("owner_id") == request.state.user_id), None)
+    return row or {"status": "IDLE", "stage": "", "message": "No Stage 04 job"}
 
 
 # ==========================================
@@ -1110,6 +1222,7 @@ def stage06_dense(project: Optional[str] = None, pixel_stride: int = 2):
     stats["units"] = "COLMAP world units (arbitrary scale, not metres); metric scale comes from Stage 07."
     with open(os.path.join(stage_dir, "dense_info.json"), "w", encoding="utf-8") as f:
         json.dump(stats, f, indent=2)
+    _persist_project_artifacts(slug)
     return {"success": True, **stats}
 
 
@@ -1157,6 +1270,7 @@ def stage07_georeference(project: Optional[str] = None, holdout_every: int = 4):
                                      holdout_every=max(2, holdout_every))
     except (FileNotFoundError, RuntimeError) as e:
         raise HTTPException(status_code=400, detail=str(e))
+    _persist_project_artifacts(slug)
     return {"success": True, **report}
 
 
@@ -1240,6 +1354,7 @@ def stage08_confidence(project: Optional[str] = None):
         rep = confidence.compute_confidence(_stage04_dir(slug))
     except (FileNotFoundError, RuntimeError) as e:
         raise HTTPException(status_code=400, detail=str(e))
+    _persist_project_artifacts(slug)
     return {"success": True, **{k: v for k, v in rep.items() if k != "confidence_ply"}}
 
 
@@ -1299,6 +1414,7 @@ def stage09_mesh(project: Optional[str] = None):
         rep = {"available": False, "reason": str(e)}
     with open(os.path.join(stage_dir, "mesh.json"), "w", encoding="utf-8") as f:
         json.dump(rep, f, indent=2)
+    _persist_project_artifacts(slug)
     return {"success": True, "mesh": rep}
 
 

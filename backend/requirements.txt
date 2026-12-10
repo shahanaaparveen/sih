@@ -35,3 +35,5 @@ pygltflib>=1.16      # GLB
 
 # --- Data layer ---
 supabase>=2.4,<3.0
+tuspy>=1.0,<2.0          # TUS resumable uploads for large video/model artifacts (>6 MB)
+PyJWT[crypto]>=2.8,<3.0   # Verify Supabase access-token JWT signatures and claims

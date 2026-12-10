@@ -16,7 +16,7 @@
 
   // ---------------------------------------------------------------- helpers ------------------
   async function api(path) {
-    const res = await fetch(path);
+    const res = await AeroAPI.fetch(path);
     let body = null;
     try { body = await res.json(); } catch (e) { /* non-JSON error page */ }
     if (!res.ok) throw new Error((body && (body.detail || body.error)) || `Request failed (${res.status})`);
@@ -24,7 +24,7 @@
   }
 
   async function apiSend(path, method) {
-    const res = await fetch(path, { method: method || 'POST' });
+    const res = await AeroAPI.fetch(path, { method: method || 'POST' });
     let body = null;
     try { body = await res.json(); } catch (e) { /* ignore */ }
     if (!res.ok) throw new Error((body && (body.detail || body.error)) || `Request failed (${res.status})`);
@@ -149,24 +149,20 @@
   }
 
   // ---------------------------------------------------------------- import / export -----------
-  function exportPackage() {
-    const a = document.createElement('a');
-    a.href = '/api/stage04/export';
-    a.download = '';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+  async function exportPackage() {
+    try { await AeroAPI.download('/api/stage04/export', ''); }
+    catch (err) { message(err.message, 'error'); return; }
     message('Building the package... your download starts in a moment. Upload it in the Colab notebook.', 'ok');
   }
 
-  function importResults(file) {
+  async function importResults(file) {
     if (!file) return;
     const btn = $('s04ImportBtn');
     btn.disabled = true;
     const form = new FormData();
     form.append('file', file);
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/stage04/import');
+    await AeroAPI.openXhr(xhr, 'POST', '/api/stage04/import');
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) message(`Uploading ${file.name}... ${Math.round((e.loaded / e.total) * 100)}%`);
     };
@@ -354,11 +350,11 @@
     $('s04DepthSlider').value = idx;
     $('s04DepthTitle').textContent = (cam.is_fill ? `GAP-FILL FRAME ${frame + 1}` : `KEYFRAME ${cam.keyframe_index + 1} · FRAME ${frame + 1}`) +
       ` · camera ${idx + 1} / ${scene.cameras.length}`;
-    $('s04Rgb').src = cam.is_fill ? `/api/frames/${frame}?v=${stamp}` : `/api/keyframes/${cam.keyframe_index}?v=${stamp}`;
+    AeroAPI.setMedia($('s04Rgb'), cam.is_fill ? `/api/frames/${frame}?v=${stamp}` : `/api/keyframes/${cam.keyframe_index}?v=${stamp}`).catch((err) => message(err.message, 'error'));
     const depthImg = $('s04DepthImg');
     depthImg.style.visibility = 'visible';
     depthImg.onerror = () => { depthImg.style.visibility = 'hidden'; $('s04DepthCaption').textContent = 'No depth map for this keyframe'; };
-    depthImg.src = `/api/stage04/depth/${frame}?v=${stamp}`;
+    AeroAPI.setMedia(depthImg, `/api/stage04/depth/${frame}?v=${stamp}`).catch(() => { depthImg.style.visibility = 'hidden'; $('s04DepthCaption').textContent = 'No depth map for this keyframe'; });
     $('s04DepthCaption').textContent = 'Depth map (warm = near)';
     setHighlight(idx);
     try {
@@ -392,17 +388,18 @@
     btn.disabled = true;
     prog.style.display = 'block';
     prog.className = 's04-runprogress running';
-    prog.textContent = 'Starting… pose + depth run on CPU (a few minutes). Live progress appears below — leave this page open.';
+    prog.textContent = 'Queuing COLMAP pose and depth processing…';
     message('');
-    apiSend('/api/stage04/run', 'POST').then(() => {
+    apiSend('/api/stage04/run', 'POST').then((started) => {
       const poll = async () => {
         let p;
-        try { p = await api('/api/stage04/run_progress'); } catch (e) { setTimeout(poll, 2000); return; }
-        prog.textContent = `${p.stage || p.status}: ${p.message || ''}`.trim();
-        if (p.status === 'RUNNING') { setTimeout(poll, 1500); return; }
+        try { p = await api(`/api/jobs/${encodeURIComponent(started.job_id)}`); } catch (e) { setTimeout(poll, 2000); return; }
+        const detail = p.progress || {};
+        prog.textContent = `${p.status}: ${p.stage || detail.stage || ''} ${detail.message || ''}`.trim();
+        if (p.status === 'QUEUED' || p.status === 'PROCESSING') { setTimeout(poll, 1500); return; }
         btn.disabled = false;
-        if (p.status === 'COMPLETED') { prog.className = 's04-runprogress ok'; prog.textContent = 'Done — ' + (p.message || ''); refresh(); }
-        else { prog.className = 's04-runprogress error'; prog.textContent = 'Failed: ' + (p.message || ''); }
+        if (p.status === 'COMPLETED') { prog.className = 's04-runprogress ok'; prog.textContent = 'Done — ' + (detail.message || 'Stage 04 artifacts are ready.'); refresh(); }
+        else { prog.className = 's04-runprogress error'; prog.textContent = 'Failed: ' + (p.error || p.status); }
       };
       setTimeout(poll, 1500);
     }).catch((err) => { btn.disabled = false; prog.className = 's04-runprogress error'; prog.textContent = err.message; });
@@ -456,7 +453,7 @@
       const d = $('s04Downloads');
       if (![...d.querySelectorAll('a')].some((a) => a.href.includes('confidence'))) {
         const a = el('a', 'outline-btn sm-btn s04-link-btn', 'Confidence cloud (.ply)');
-        a.href = '/api/stage08/confidence.ply'; a.setAttribute('download', '');
+        a.href = '#'; a.addEventListener('click', (event) => { event.preventDefault(); AeroAPI.download('/api/stage08/confidence.ply').catch((err) => { $('s04ActionInfo').textContent = err.message; }); });
         d.appendChild(a); d.style.display = 'flex';
       }
       $('s04ActionInfo').textContent = 'Confidence map ready';
@@ -503,7 +500,7 @@
     d.style.display = 'flex';
     const links = [['Dense cloud (.ply)', '/api/stage06/dense.ply'], ['Point cloud (.las)', '/api/stage06/dense.las']];
     if (hasGeo) links.push(['Metric cloud (.ply)', '/api/stage07/dense_metric.ply'], ['Flight track (.geojson)', '/api/stage07/track.geojson']);
-    d.replaceChildren(...links.map(([label, href]) => { const a = el('a', 'outline-btn sm-btn s04-link-btn', label); a.href = href; a.setAttribute('download', ''); return a; }));
+    d.replaceChildren(...links.map(([label, href]) => { const a = el('a', 'outline-btn sm-btn s04-link-btn', label); a.href = '#'; a.addEventListener('click', (event) => { event.preventDefault(); AeroAPI.download(href).catch((err) => { $('s04ActionInfo').textContent = err.message; }); }); return a; }));
   }
 
   async function meshBuild() {
@@ -522,7 +519,7 @@
         links.forEach(([label, href]) => {
           if (![...d.querySelectorAll('a')].some((a) => a.href.includes(href))) {
             const a = el('a', 'outline-btn sm-btn s04-link-btn', label);
-            a.href = href; a.setAttribute('download', ''); d.appendChild(a);
+            a.href = '#'; a.addEventListener('click', (event) => { event.preventDefault(); AeroAPI.download(href).catch((err) => { $('s04ActionInfo').textContent = err.message; }); }); d.appendChild(a);
           }
         });
       } else {

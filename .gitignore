@@ -23,6 +23,9 @@ backend/storage/trajectories/*
 backend/storage/stage04/
 backend/storage/*.json
 backend/storage/**/*.json
+dist/
+.vercel/
+node_modules/
 backend/storage/*.db
 
 # Secrets / env

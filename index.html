@@ -14,6 +14,19 @@
     <link rel="stylesheet" href="assets/css/styles.css?v=4" />
   </head>
   <body>
+    <section id="authGate" class="auth-gate" hidden>
+      <form id="authForm" class="auth-card">
+        <div class="brand-name">Aero<b>3D</b> <span class="brand-tag">SIGN IN</span></div>
+        <p>Sign in to access your private reconstruction projects.</p>
+        <label for="authEmail">Email</label>
+        <input id="authEmail" type="email" autocomplete="email" required />
+        <label for="authPassword">Password</label>
+        <input id="authPassword" type="password" autocomplete="current-password" minlength="8" required />
+        <p id="authMessage" role="status" aria-live="polite"></p>
+        <button id="authSubmit" class="primary-btn" type="submit">Sign in</button>
+        <button id="authSignUp" class="outline-btn" type="button">Create account</button>
+      </form>
+    </section>
     <!-- Navigation Header -->
     <header class="topbar">
       <div class="brand">
@@ -24,6 +37,7 @@
         </div>
         <span class="brand-name">Aero<b>3D</b> <span class="brand-tag">ONEPASS</span></span>
       </div>
+      <button id="authSignOut" type="button" class="outline-btn sm-btn">Sign out</button>
     </header>
 
     <main class="app-shell">
@@ -1294,6 +1308,10 @@ k1=-0.04281 k2=0.01562 p1=0.00018 p2=-0.00009</pre>
       </div>
     </div>
 
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <script src="assets/js/runtime-config.js"></script>
+    <script src="assets/js/auth.js"></script>
+    <script src="assets/js/api.js"></script>
     <script src="assets/js/app.js?v=4"></script>
     <script src="assets/js/stage04.js?v=4"></script>
   </body>

@@ -1,18 +1,5 @@
 // Aero3D OnePass - Pipeline & 3D Interactive Controller
 
-// Generic stage descriptions (no fabricated numbers). Real per-run numbers are logged live by the
-// pipeline and shown on the Pose & Depth page.
-const logs = [
-  '[01 INGEST] Reading video · extracting frames & metadata',
-  '[02 PREPROCESS] Scoring frame sharpness · selecting overlapping keyframes',
-  '[03 MASKING] Detecting & masking dynamic objects (people / vehicles)',
-  '[04 POSE+DEPTH] COLMAP camera pose · Depth Anything V2 depth',
-  '[05 FUSION] Back-projecting depth into a dense point cloud',
-  '[06 RECON] Dense point cloud · surface mesh',
-  '[07 GEOREF] Aligning to GPS for metric scale',
-  '[08 EXPORT] Preparing deliverables (PLY / LAS / OBJ / GLB / GeoJSON)'
-];
-
 const phaseLabels = [
   '01 · Data Ingestion',
   '02 · Frame Preprocessing',
@@ -25,7 +12,7 @@ const phaseLabels = [
 ];
 
 let running = false;
-let progress = 48;
+let progress = 0;
 let scene, camera, renderer, modelGroup, wireframeMesh, pathLine, solidMaterial;
 
 function log(message) {
@@ -71,67 +58,46 @@ function setProgress(value) {
   });
 }
 
-function runPipeline() {
+async function runPipeline() {
   if (running) return;
+  if (!localStorage.getItem('aero3d.activeProjectId')) {
+    log('[SYSTEM] Select or upload a processed project before starting Stage 04.');
+    return;
+  }
   running = true;
-  
   const statusPill = document.getElementById('inputStatus');
   const runBtn = document.getElementById('runAll');
-  
-  if (statusPill) {
-    statusPill.textContent = 'PROCESSING';
-    statusPill.className = 'status-pill processing';
-  }
-  
-  if (runBtn) {
-    runBtn.innerHTML = `
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" style="animation: spin 1s linear infinite;"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48l2.83-2.83"/></svg>
-      Processing...
-    `;
-  }
-
-  log('[SYSTEM] Starting 3D reconstruction pipeline execution...');
-  let step = 0;
-  
-  const timer = setInterval(() => {
-    if (step < logs.length) {
-      log(logs[step]);
-      setProgress(Math.min(100, Math.round(((step + 1) / logs.length) * 100)));
-      step++;
-    } else {
-      clearInterval(timer);
+  if (statusPill) { statusPill.textContent = 'QUEUING'; statusPill.className = 'status-pill processing'; }
+  if (runBtn) runBtn.disabled = true;
+  log('[SYSTEM] Queuing Stage 04 pose and depth reconstruction.');
+  const fail = (error) => {
+    running = false;
+    if (runBtn) runBtn.disabled = false;
+    if (statusPill) { statusPill.textContent = 'ERROR'; statusPill.className = 'status-pill idle'; }
+    log(`[SYSTEM] ${error.message}`);
+  };
+  try {
+    const response = await AeroAPI.fetch('/api/stage04/run', { method: 'POST' });
+    const started = await response.json();
+    if (!response.ok) throw new Error(started.detail || `Request failed (${response.status})`);
+    const poll = async () => {
+      const jobResponse = await AeroAPI.fetch(`/api/jobs/${encodeURIComponent(started.job_id)}`);
+      const job = await jobResponse.json();
+      if (!jobResponse.ok) throw new Error(job.detail || `Job status failed (${jobResponse.status})`);
+      const detail = job.progress || {};
+      const stage = job.stage || detail.stage || job.status;
+      const stageLabel = document.getElementById('currentStageLabel');
+      if (stageLabel) stageLabel.textContent = stage;
+      log(`[JOB ${job.status}] ${stage}${detail.message ? ` · ${detail.message}` : ''}`);
+      if (job.status === 'QUEUED' || job.status === 'PROCESSING') return setTimeout(() => poll().catch(fail), 2000);
       running = false;
-      
-      if (statusPill) {
-        statusPill.textContent = 'COMPLETE';
-        statusPill.className = 'status-pill ready';
-      }
-      
-      if (runBtn) {
-        runBtn.innerHTML = `
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg>
-          Pipeline Done (Re-run)
-        `;
-      }
-      
-      const exportCount = document.getElementById('exportCount');
-      if (exportCount) exportCount.textContent = '4 READY';
-      
-      log('[SYSTEM] Job #26158 successfully completed!');
-      
-      // Persist completed 3D reconstruction job to MongoDB Compass (pipeline_jobs)
-      saveJobToMongo({
-        job_id: 'JOB-26158',
-        status: 'COMPLETED',
-        preset: document.querySelector('.preset.selected')?.dataset?.preset || 'balanced',
-        frame_density: parseInt(document.getElementById('density')?.value || 3),
-        dynamic_masking: true,
-        execution_logs: Array.from(document.querySelectorAll('.log-line')).map(l => l.textContent)
-      });
-    }
-  }, 700);
+      if (runBtn) runBtn.disabled = false;
+      if (statusPill) { statusPill.textContent = job.status; statusPill.className = `status-pill ${job.status === 'COMPLETED' ? 'ready' : 'idle'}`; }
+      log(job.status === 'COMPLETED' ? '[SYSTEM] Stage 04 artifacts were persisted successfully.' : `[SYSTEM] Stage 04 ${job.status.toLowerCase()}: ${job.error || 'See worker logs.'}`);
+    };
+    setTimeout(() => poll().catch(fail), 1000);
+  } catch (error) { fail(error); }
 }
-
 // Stage 02 keyframe-selection dropdown: the backend owns the default, the user's last choice wins
 const KEYFRAME_MODE_HINTS = {
   sfm: 'Keyframes overlap 88-96% and are the sharpest of their neighbours: the most accurate input for COLMAP.',
@@ -161,7 +127,7 @@ function applyKeyframeModeDefault(health) {
 // MongoDB Integration Helpers
 async function checkMongoHealth() {
   try {
-    const res = await fetch('/api/health');
+    const res = await AeroAPI.fetch('/api/health');
     const data = await res.json();
     applyKeyframeModeDefault(data);
     const mongoStatusText = document.getElementById('mongoStatusText');
@@ -233,7 +199,7 @@ async function saveTelemetryToMongo(state) {
       velocity_vectors: `VN: +${vn.toFixed(1)} · VE: +${ve.toFixed(1)} · VD: ${vd.toFixed(2)} m/s`
     };
 
-    const res = await fetch('/api/telemetry', {
+    const res = await AeroAPI.fetch('/api/telemetry', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -256,7 +222,7 @@ async function saveTelemetryToMongo(state) {
 
 async function saveJobToMongo(jobData) {
   try {
-    const res = await fetch('/api/pipeline/job', {
+    const res = await AeroAPI.fetch('/api/pipeline/job', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(jobData)
@@ -853,7 +819,7 @@ function updateThreeFlightPath(trajectory) {
 // Fetch Trajectory Data from Backend
 async function loadTrajectoryData() {
   try {
-    const res = await fetch('/api/trajectory');
+    const res = await AeroAPI.fetch('/api/trajectory');
     if (res.ok) {
       const data = await res.json();
       if (data && data.trajectory && data.trajectory.length > 0) {
@@ -1349,16 +1315,15 @@ function populateKeyframesFilmstrip() {
       card.dataset.frame = item.frame_number;
       card.title = `Click to inspect Frame #${item.frame_number + 1} (${item.timestamp}s)`;
 
-      const imgSrc = item.url || `/api/keyframes/${item.keyframe_index !== undefined ? item.keyframe_index : idx}`;
-
       card.innerHTML = `
-        <img class="keyframe-thumb" src="${imgSrc}" alt="Frame #${item.frame_number + 1}">
+        <img class="keyframe-thumb" alt="Frame #${item.frame_number + 1}">
         <div class="keyframe-info">
           <strong>Frame #${item.frame_number + 1}</strong>
           <span>Time: ${item.timestamp}s</span>
           <span class="keyframe-sharpness">Sharpness: ${item.sharpness}</span>
         </div>
       `;
+      AeroAPI.setMedia(card.querySelector('img'), item.url || `/api/keyframes/${item.keyframe_index !== undefined ? item.keyframe_index : idx}`).catch(() => {});
 
       card.addEventListener('click', () => {
         updateColabFrameDisplay(item.frame_index !== undefined ? item.frame_index : item.frame_number);
@@ -1373,7 +1338,7 @@ function populateKeyframesFilmstrip() {
     });
   };
 
-  fetch('/api/video/keyframes?count=8')
+  AeroAPI.fetch('/api/video/keyframes?count=8')
     .then(r => r.json())
     .then(data => {
       if (data && data.keyframes && data.keyframes.length > 0) {
@@ -1849,7 +1814,7 @@ document.addEventListener('DOMContentLoaded', () => {
   populateKeyframesFilmstrip();
 
   // Query Python backend OpenCV metadata
-  fetch('/api/video/metadata')
+  AeroAPI.fetch('/api/video/metadata')
     .then(r => r.json())
     .then(data => {
       if (data && data.total_frames) {
@@ -2187,37 +2152,39 @@ document.addEventListener('DOMContentLoaded', () => {
     const formData = new FormData();
     formData.append('video', file);
 
-    // Live progress polling
     const progressStatusEl = document.getElementById('uploadProcessingStatus');
-    const pollInterval = setInterval(async () => {
-      try {
-        const pRes = await fetch('/api/progress');
-        if (pRes.ok) {
-          const pData = await pRes.json();
-          if (pData && pData.status === 'PROCESSING') {
-            if (progressStatusEl) {
-              progressStatusEl.innerHTML = `<span style="color:var(--orange-primary);font-weight:600;">[${pData.percent}%]</span> ${pData.stage}: ${pData.current_frame} / ${pData.total_frames} frames`;
-            }
-          }
-        }
-      } catch (e) {
-        // ignore polling errors
-      }
-    }, 400);
-
     try {
       const modeSelect = document.getElementById('keyframeModeSelect');
       const keyframeMode = modeSelect ? modeSelect.value : '';
-      const res = await fetch('/api/process-video' + (keyframeMode ? `?keyframe_mode=${encodeURIComponent(keyframeMode)}` : ''), {
-        method: 'POST',
-        body: formData
-      });
-
-      clearInterval(pollInterval);
+      const res = await AeroAPI.upload('/api/process-video' + (keyframeMode ? `?keyframe_mode=${encodeURIComponent(keyframeMode)}` : ''), formData,
+        (loaded, total) => { if (progressStatusEl) progressStatusEl.textContent = `Uploading video: ${Math.round((loaded / total) * 100)}%`; });
 
       if (res.ok) {
-        const data = await res.json();
-        log(`[FASTAPI] ✅ Video processed successfully (keyframe mode: ${data.keyframe_mode}) · Res: ${data.resolution} · FPS: ${data.fps} · Extracted: ${data.number_of_extracted_frames} · Sharp: ${data.number_of_sharp_frames} · Keyframes: ${data.number_of_final_keyframes} · Trajectory: ${data.trajectory_points} pts`);
+        const accepted = await res.json();
+        const projectId = accepted.project_id;
+        localStorage.setItem('aero3d.activeProjectId', projectId);
+        localStorage.setItem('aero3d.activeProjectSlug', projectId);
+        activeProjectFilename = accepted.filename;
+        log(`[FASTAPI] Job ${accepted.job_id} queued for ${accepted.filename}.`);
+        let job;
+        while (true) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          const jobResponse = await AeroAPI.fetch(`/api/jobs/${encodeURIComponent(accepted.job_id)}`);
+          job = await jobResponse.json();
+          const progress = job.progress || {};
+          if (progressStatusEl) {
+            const realProgress = Number.isFinite(progress.percent) ? ` · ${progress.percent}%` : '';
+            progressStatusEl.textContent = `${job.status}: ${job.stage || 'waiting'}${realProgress}`;
+          }
+          if (['COMPLETED', 'FAILED', 'CANCELLED'].includes(job.status)) break;
+        }
+        if (job.status !== 'COMPLETED') throw new Error(job.error || `Job ${job.status.toLowerCase()}.`);
+        const selectResponse = await AeroAPI.fetch(`/api/projects/select?project_id=${encodeURIComponent(projectId)}`, { method: 'POST' });
+        const selected = await selectResponse.json();
+        const data = selected.data;
+        if (!data) throw new Error('The completed project could not be restored.');
+        loadProjectsList();
+        log(`[FASTAPI] ✅ Video processed · Res: ${data.resolution} · FPS: ${data.fps} · Extracted: ${data.number_of_extracted_frames} · Sharp: ${data.number_of_sharp_frames} · Keyframes: ${data.number_of_final_keyframes} · Trajectory: ${data.trajectory_points} pts`);
         
         if (dropZone) {
           dropZone.innerHTML = `
@@ -2293,7 +2260,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       } else {
         const errData = await res.json().catch(() => ({}));
-        log(`[FASTAPI] ❌ Video processing failed: ${errData.detail || errData.error || 'Check video format'}`);
+        log(`[FASTAPI] ❌ Video upload failed: ${errData.detail || errData.error || 'Check video format'}`);
         if (dropZone) {
           dropZone.innerHTML = `
             <div class="dropzone-icon" style="color: #ef4444;">
@@ -2312,6 +2279,7 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (err) {
       console.warn('[FASTAPI BACKEND] Server upload notice:', err);
       log(`[FASTAPI] ❌ Error: ${err.message}`);
+      if (progressStatusEl) progressStatusEl.textContent = err.message;
     }
   }
 
@@ -2338,7 +2306,7 @@ document.addEventListener('DOMContentLoaded', () => {
     await loadTrajectoryData();
 
     // 6. Update progress to Stage 02
-    setProgress(25);
+
     const pill = document.getElementById('inputStatus');
     if (pill) {
       pill.textContent = 'PROCESSED';
@@ -2560,7 +2528,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function fetchVideoMetadata() {
     try {
-      const res = await fetch('/api/video/metadata');
+      const res = await AeroAPI.fetch('/api/video/metadata');
       if (res.ok) {
         const data = await res.json();
         if (data.total_frames) colabState.totalFrames = data.total_frames;
@@ -2610,7 +2578,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Update main photographic image frame (NOT A VIDEO!)
     if (colabMainImage) {
       colabMainImage.style.display = 'block';
-      colabMainImage.src = `/api/video/frame_image?frame=${frameIndex}&width=1280`;
+      AeroAPI.setMedia(colabMainImage, `/api/video/frame_image?frame=${frameIndex}&width=1280`).catch((err) => log(`[FRAME] ${err.message}`));
     }
     const emptyState = document.getElementById('colabEmptyState');
     if (emptyState) emptyState.style.display = 'none';
@@ -2643,12 +2611,12 @@ document.addEventListener('DOMContentLoaded', () => {
         ctx.clearRect(0, 0, frame2dCanvas.width, frame2dCanvas.height);
         ctx.drawImage(img, 0, 0, frame2dCanvas.width, frame2dCanvas.height);
       };
-      img.src = `/api/video/frame_image?frame=${frameIndex}&width=640`;
+      AeroAPI.setMedia(img, `/api/video/frame_image?frame=${frameIndex}&width=640`).catch(() => {});
     }
 
     // Fetch exact Laplacian sharpness asynchronously
     try {
-      const infoRes = await fetch(`/api/video/frame_info?frame=${frameIndex}`);
+      const infoRes = await AeroAPI.fetch(`/api/video/frame_info?frame=${frameIndex}`);
       if (infoRes.ok) {
         const info = await infoRes.json();
         if (colabSharpness && info.sharpness !== undefined) {
@@ -2663,7 +2631,7 @@ document.addEventListener('DOMContentLoaded', () => {
   async function loadKeyframesFilmstrip() {
     if (!keyframesFilmstrip) return;
     try {
-      const res = await fetch('/api/video/keyframes');
+      const res = await AeroAPI.fetch('/api/video/keyframes');
       if (res.ok) {
         const data = await res.json();
         colabState.keyframes = data.keyframes || [];
@@ -2696,7 +2664,7 @@ document.addEventListener('DOMContentLoaded', () => {
       card.title = `Click to inspect Frame #${kf.frame_number} (${kf.timestamp_sec.toFixed(2)}s)`;
 
       card.innerHTML = `
-        <img src="${kf.image_url}" class="keyframe-thumb" alt="Frame #${kf.frame_number}" loading="lazy" />
+        <img class="keyframe-thumb" alt="Frame #${kf.frame_number}" loading="lazy" />
         <div class="keyframe-info">
           <div class="keyframe-frame-num">Frame #${kf.frame_number}</div>
           <div class="keyframe-time-row">
@@ -2706,12 +2674,13 @@ document.addEventListener('DOMContentLoaded', () => {
           <span class="keyframe-sharpness">Sharpness: ${kf.sharpness.toFixed(1)}</span>
         </div>
       `;
+      AeroAPI.setMedia(card.querySelector('img'), kf.image_url).catch(() => {});
 
       card.addEventListener('click', () => {
         showColabFrame(kf.frame_index);
         const kfImg = document.getElementById('selectedKeyframeImage');
         if (kfImg) {
-          kfImg.src = kf.image_url || `/api/video/frame_image?frame=${kf.frame_index}&width=1280`;
+          kfImg.src = AeroAPI.url(kf.image_url || `/api/video/frame_image?frame=${kf.frame_index}&width=1280`);
         }
         const timeEl = document.getElementById('keyframeTimestamp');
         if (timeEl) timeEl.textContent = kf.timestamp_sec.toFixed(2);
@@ -2867,7 +2836,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const kfImg = document.getElementById('selectedKeyframeImage');
     if (kfImg) {
       kfImg.style.display = 'block';
-      kfImg.src = kf.url || `/api/keyframes/${keyframeIndex}` || `/api/video/frame_image?frame=${frameIndex}&width=1280`;
+      AeroAPI.setMedia(kfImg, kf.url || `/api/keyframes/${keyframeIndex}`).catch((err) => log(`[KEYFRAME] ${err.message}`));
     }
 
     // Sync Slider & Number Input (IntSlider)
@@ -2879,7 +2848,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function loadSelectedKeyframes() {
     try {
-      const res = await fetch('/api/video/keyframes');
+      const res = await AeroAPI.fetch('/api/video/keyframes');
       if (res.ok) {
         const data = await res.json();
         window.currentKeyframesData = data;
@@ -2961,7 +2930,7 @@ document.addEventListener('DOMContentLoaded', () => {
         a.remove();
         log('[TRAJECTORY] Exported camera_trajectory.json');
       } else {
-        window.open('/api/trajectory', '_blank');
+        AeroAPI.open('/api/trajectory').catch((err) => log(`[TRAJECTORY] ${err.message}`));
       }
     });
   }
@@ -2985,10 +2954,11 @@ document.addEventListener('DOMContentLoaded', () => {
   // ==========================================
   let projectsList = [];
   let activeProjectFilename = null;
+  let activeProjectId = localStorage.getItem('aero3d.activeProjectId');
 
   async function loadProjectsList() {
     try {
-      const res = await fetch('/api/projects');
+      const res = await AeroAPI.fetch('/api/projects');
       if (res.ok) {
         const json = await res.json();
         if (json.success && Array.isArray(json.projects)) {
@@ -3000,10 +2970,20 @@ document.addEventListener('DOMContentLoaded', () => {
           const activeProj = projectsList.find(p => p.is_active);
           if (activeProj) {
             activeProjectFilename = activeProj.filename;
+            activeProjectId = activeProj.project_id;
+            localStorage.setItem('aero3d.activeProjectId', activeProjectId);
+            localStorage.setItem('aero3d.activeProjectSlug', activeProjectId);
             updateDashboardProjectDetails(activeProj);
           } else if (projectsList.length > 0 && !activeProjectFilename) {
             activeProjectFilename = projectsList[0].filename;
+            activeProjectId = projectsList[0].project_id;
+            localStorage.setItem('aero3d.activeProjectId', activeProjectId);
+            localStorage.setItem('aero3d.activeProjectSlug', activeProjectId);
             updateDashboardProjectDetails(projectsList[0]);
+          }
+          const toRestore = activeProj || projectsList[0];
+          if (toRestore && (!activeProj || localStorage.getItem('aero3d.activeProjectId') !== toRestore.project_id)) {
+            await selectProject(toRestore);
           }
           return projectsList;
         }
@@ -3041,7 +3021,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     sortedProjects.forEach(proj => {
-      const isActive = proj.filename === activeProjectFilename;
+      const isActive = proj.project_id === activeProjectId;
       const card = document.createElement('button');
       card.type = 'button';
       card.className = `project-file-card ${isActive ? 'active-project' : ''}`;
@@ -3086,11 +3066,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function selectProject(proj) {
     activeProjectFilename = proj.filename;
+    activeProjectId = proj.project_id;
+    localStorage.setItem('aero3d.activeProjectId', activeProjectId);
+    localStorage.setItem('aero3d.activeProjectSlug', activeProjectId);
     log(`[PROJECTS] Selecting "${proj.filename}"...`);
 
     // Fetch and switch active project on backend
     try {
-      const res = await fetch(`/api/projects/select?filename=${encodeURIComponent(proj.filename)}`, {
+      const res = await AeroAPI.fetch(`/api/projects/select?project_id=${encodeURIComponent(proj.project_id)}`, {
         method: 'POST'
       });
       if (res.ok) {

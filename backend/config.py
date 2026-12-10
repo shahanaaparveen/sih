@@ -5,6 +5,7 @@ Values come from environment variables / a project-root .env file, else the safe
 Import as:  from config import settings
 """
 from typing import List
+import os
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -13,6 +14,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     # --- Server / CORS (single-user local demo: only localhost is allowed) ---
+    ENVIRONMENT: str = "development"
     CORS_ORIGINS: List[str] = ["http://localhost:8000", "http://127.0.0.1:8000"]
 
     # --- Upload guards (P2.3) ---
@@ -33,6 +35,23 @@ class Settings(BaseSettings):
     SUPABASE_URL: str = ""
     SUPABASE_ANON_KEY: str = ""
     SUPABASE_SERVICE_ROLE_KEY: str = ""
+    SUPABASE_JWT_SECRET: str = ""
+    SUPABASE_VIDEO_BUCKET: str = "aero3d-videos"
+    SUPABASE_RESULTS_BUCKET: str = "aero3d-results"
+    AERO3D_STORAGE_ROOT: str = ""
+    SIGNED_URL_TTL_SECONDS: int = 900
+    AUTH_REQUIRED: bool = False
+    JOB_MAX_ATTEMPTS: int = 3
+    JOB_LEASE_SECONDS: int = 180
+    JOB_POLL_SECONDS: float = 2.0
+
+    @property
+    def STORAGE_ROOT(self) -> str:
+        return os.path.abspath(self.AERO3D_STORAGE_ROOT or os.path.join(os.path.dirname(__file__), "storage"))
+
+    @property
+    def production(self) -> bool:
+        return self.ENVIRONMENT.lower() in {"production", "prod"}
 
     @property
     def MAX_UPLOAD_BYTES(self) -> int:
