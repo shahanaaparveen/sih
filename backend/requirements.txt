@@ -34,6 +34,6 @@ trimesh>=4.0         # OBJ / mesh utils
 pygltflib>=1.16      # GLB
 
 # --- Data layer ---
-supabase>=2.4,<3.0
+supabase==2.34.1       # Header behavior verified; see services/supabase_client.py
 tuspy>=1.0,<2.0          # TUS resumable uploads for large video/model artifacts (>6 MB)
 PyJWT[crypto]>=2.8,<3.0   # Verify Supabase access-token JWT signatures and claims

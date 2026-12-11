@@ -33,7 +33,7 @@ class Settings(BaseSettings):
     # --- Data layer: SQLite by default; flip USE_SUPABASE=true once keys are set (P1) ---
     USE_SUPABASE: bool = False
     SUPABASE_URL: str = ""
-    SUPABASE_ANON_KEY: str = ""
+    # Backend-only API key: new Supabase secret key, or legacy service_role JWT.
     SUPABASE_SERVICE_ROLE_KEY: str = ""
     # Optional legacy HS256 verification; ES256/RS256 keys are fetched from Supabase JWKS.
     SUPABASE_JWT_SECRET: str = ""

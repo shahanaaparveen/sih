@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 from config import settings
+from services.supabase_client import create_supabase_client
 
 _ISO = "%Y-%m-%dT%H:%M:%S.%f"
 
@@ -111,10 +112,9 @@ class SupabaseStore:
     TABLE = "aero3d_documents"
 
     def __init__(self):
-        from supabase import create_client  # lazy import; only when actually used
         if not (settings.SUPABASE_URL and settings.SUPABASE_SERVICE_ROLE_KEY):
             raise RuntimeError("SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are not set")
-        self.client = create_client(settings.SUPABASE_URL, settings.SUPABASE_SERVICE_ROLE_KEY)
+        self.client = create_supabase_client(settings.SUPABASE_URL, settings.SUPABASE_SERVICE_ROLE_KEY)
         self.client.table(self.TABLE).select("id").limit(1).execute()  # fail fast
 
     def insert(self, collection: str, doc: Dict[str, Any]) -> str:

@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from config import settings
+from services.supabase_client import create_supabase_client
 
 
 def _iso(value: Optional[datetime] = None) -> str:
@@ -129,10 +130,9 @@ class SqliteJobQueue:
 
 class SupabaseJobQueue:
     def __init__(self):
-        from supabase import create_client
         if not (settings.SUPABASE_URL and settings.SUPABASE_SERVICE_ROLE_KEY):
             raise RuntimeError("Supabase job queue requires backend service credentials")
-        self.client = create_client(settings.SUPABASE_URL, settings.SUPABASE_SERVICE_ROLE_KEY)
+        self.client = create_supabase_client(settings.SUPABASE_URL, settings.SUPABASE_SERVICE_ROLE_KEY)
         self.table = "aero3d_jobs"
 
     def enqueue(self, job: Dict[str, Any]):

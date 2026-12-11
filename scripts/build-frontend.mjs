@@ -13,6 +13,18 @@ const supabaseKey = (process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_PUBLI
 if (!supabaseUrl || !supabaseKey) {
   throw new Error('SUPABASE_URL and SUPABASE_ANON_KEY (or SUPABASE_PUBLISHABLE_KEY) are required for production auth builds.');
 }
+const legacyClaims = supabaseKey.split('.')[1];
+let isLegacyServiceRoleJwt = false;
+if (supabaseKey.split('.').length === 3 && legacyClaims) {
+  try {
+    isLegacyServiceRoleJwt = JSON.parse(Buffer.from(legacyClaims, 'base64url').toString('utf8')).role === 'service_role';
+  } catch {
+    // Malformed legacy tokens are handled by Supabase Auth; do not echo the value.
+  }
+}
+if (supabaseKey.startsWith('sb_secret_') || isLegacyServiceRoleJwt) {
+  throw new Error('The frontend build requires a publishable/anon key; secret and service_role keys are server-only.');
+}
 
 await rm(out, { recursive: true, force: true });
 await mkdir(out, { recursive: true });

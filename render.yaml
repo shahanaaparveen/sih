@@ -20,8 +20,6 @@ services:
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
-      - key: SUPABASE_ANON_KEY
-        sync: false
       - key: MAX_UPLOAD_MB
         value: "512"
       - key: MAX_FRAMES_ON_DISK

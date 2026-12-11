@@ -6,14 +6,14 @@ from urllib.parse import urlsplit, urlunsplit
 from typing import Optional
 
 from config import settings
+from services.supabase_client import api_key_headers, create_supabase_client
 
 
 class SupabaseObjectStorage:
     def __init__(self):
         if not (settings.SUPABASE_URL and settings.SUPABASE_SERVICE_ROLE_KEY):
             raise RuntimeError("Supabase object storage is not configured")
-        from supabase import create_client
-        self.client = create_client(settings.SUPABASE_URL, settings.SUPABASE_SERVICE_ROLE_KEY)
+        self.client = create_supabase_client(settings.SUPABASE_URL, settings.SUPABASE_SERVICE_ROLE_KEY)
 
     def healthy(self) -> bool:
         try:
@@ -31,11 +31,9 @@ class SupabaseObjectStorage:
             if host.endswith(".supabase.co") and not host.endswith(".storage.supabase.co"):
                 host = host[:-len(".supabase.co")] + ".storage.supabase.co"
             endpoint = urlunsplit((parts.scheme, host, "/storage/v1/upload/resumable", "", ""))
-            uploader_client = tus_client.TusClient(endpoint, headers={
-                "Authorization": f"Bearer {settings.SUPABASE_SERVICE_ROLE_KEY}",
-                "apikey": settings.SUPABASE_SERVICE_ROLE_KEY,
-                "x-upsert": "true",
-            })
+            headers = api_key_headers(settings.SUPABASE_SERVICE_ROLE_KEY)
+            headers["x-upsert"] = "true"
+            uploader_client = tus_client.TusClient(endpoint, headers=headers)
             with open(local_path, "rb") as stream:
                 uploader = uploader_client.uploader(
                     file_stream=stream,
@@ -55,7 +53,7 @@ class SupabaseObjectStorage:
         import httpx
         key = settings.SUPABASE_SERVICE_ROLE_KEY
         url = settings.SUPABASE_URL.rstrip("/") + "/storage/v1/object/" + quote(bucket, safe="") + "/" + quote(object_path, safe="/")
-        with httpx.stream("GET", url, headers={"apikey": key, "Authorization": f"Bearer {key}"}, timeout=None) as response:
+        with httpx.stream("GET", url, headers=api_key_headers(key), timeout=None) as response:
             response.raise_for_status()
             with open(local_path, "wb") as stream:
                 for chunk in response.iter_bytes(1024 * 1024):
