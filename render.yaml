@@ -1,7 +1,9 @@
+
 services:
   - type: web
     name: aero3d-api
     runtime: docker
+    plan: free
     dockerfilePath: ./Dockerfile
     dockerContext: .
     healthCheckPath: /api/ready
@@ -26,30 +28,3 @@ services:
         value: "1500"
       - key: AUTH_REQUIRED
         value: "true"
-  - type: worker
-    name: aero3d-reconstruction-worker
-    runtime: docker
-    dockerfilePath: ./Dockerfile
-    dockerContext: .
-    dockerCommand: python worker.py
-    envVars:
-      - key: ENVIRONMENT
-        value: production
-      - key: PYTHONUNBUFFERED
-        value: "1"
-      - key: USE_SUPABASE
-        value: "true"
-      - key: AERO3D_STORAGE_ROOT
-        value: /var/data/aero3d
-      - key: SUPABASE_URL
-        sync: false
-      - key: SUPABASE_SERVICE_ROLE_KEY
-        sync: false
-      - key: SUPABASE_VIDEO_BUCKET
-        value: aero3d-videos
-      - key: SUPABASE_RESULTS_BUCKET
-        value: aero3d-results
-      - key: JOB_MAX_ATTEMPTS
-        value: "3"
-      - key: JOB_LEASE_SECONDS
-        value: "180"
