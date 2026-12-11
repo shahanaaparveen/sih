@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     SUPABASE_URL: str = ""
     SUPABASE_ANON_KEY: str = ""
     SUPABASE_SERVICE_ROLE_KEY: str = ""
+    # Optional legacy HS256 verification; ES256/RS256 keys are fetched from Supabase JWKS.
     SUPABASE_JWT_SECRET: str = ""
     SUPABASE_VIDEO_BUCKET: str = "aero3d-videos"
     SUPABASE_RESULTS_BUCKET: str = "aero3d-results"
